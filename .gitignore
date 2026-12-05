@@ -1,0 +1,19 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+*.ff1sec
+*.key
+*.pem
+tmp/
+.claude/
+.codex/
+
+
+# Added by cargo
+#
+# already existing elements were commented out
+
+#/target
+/ct/target

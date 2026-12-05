@@ -1,0 +1,58 @@
+[package]
+name = "fourfold"
+version = "0.1.0"
+edition = "2024"
+description = "Paranoid hybrid file encryption: X448 + ML-KEM-1024 + FrodoKEM-1344 + HQC-256, triple signatures"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+repository = "https://github.com/ronskii2/fourfold"
+readme = "README.md"
+keywords = ["post-quantum", "encryption", "hybrid", "ml-kem", "hqc"]
+categories = ["cryptography", "command-line-utilities"]
+
+
+[dependencies]
+aes-gcm-siv = "0.12.1"
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = "0.11.0"
+cshake = { version = "0.2.1", features = ["zeroize"] }
+base16ct = { version = "1.0.0", features = ["alloc"] }
+base64ct = "1.8.3"
+ed448-goldilocks = { version = "=0.14.0-pre.15", features = ["signing"] }
+frodo-kem = { version = "=0.1.0", default-features = false, features = ["frodo1344shake", "std", "serde"] }  # serde: the crate fails to build without it (0.1.0)
+getrandom = "0.4.3"
+hqc-kem = { path = "vendor/hqc-kem", version = "=0.1.0-rc.0" }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem1024", "std"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize", "rand_core"] }
+rand_core = "0.10.1"
+shake = { version = "0.1.0", features = ["zeroize"] }
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+x448 = { version = "=0.14.0-pre.12", features = ["static_secrets"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+region = "4.0.2"
+rustix = { version = "1.1.6", features = ["process", "std", "termios"] }
+sha2 = "0.11.0"
+subtle = "2.6.1"
+
+[features]
+# Only for the ctgrind check in ct/: exposes the addresses of secret key bytes.
+ct-regions = []
+
+[[bin]]
+name = "fourfold"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 2
+
+[dev-dependencies]
+aes = "0.9.4"
+serde_json = "1.0.154"
+sha2 = "0.11.0"

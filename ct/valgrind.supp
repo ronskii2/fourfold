@@ -1,0 +1,8 @@
+# HQC keygen rejection sampling (re-run inside decapsulation): the loop bound and the accept/reject test depend on
+# XOF bytes of rejected candidates and on the duplicate count, not on accepted positions (as in the reference
+# implementation).
+{
+   hqc-rejection-sampling-loop
+   Memcheck:Cond
+   fun:*sample_fixed_wt_rej*
+}

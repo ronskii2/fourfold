@@ -1,0 +1,85 @@
+# Heavy jobs (fuzzing, timing, Valgrind) run only on GitHub runners.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "clippy, rustfmt" }
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: FOURFOLD_INSECURE_KDF=1 cargo test --release
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+  ctgrind:
+    # Secret key bytes marked undefined for Valgrind memcheck: any secret-dependent branch or memory index fails.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update -q && sudo apt-get install -y -q valgrind
+      - run: cargo build --release --manifest-path ct/Cargo.toml
+      - run: valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 --suppressions=ct/valgrind.supp -s ct/target/release/fourfold-ctgrind 2>&1 | tee ctgrind.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: ctgrind-log, path: ctgrind.log }
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: FOURFOLD_FUZZ_ITERS=100000 cargo test --release --test fuzz -- --ignored --nocapture 2>&1 | tee fuzz.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: fuzz-log, path: fuzz.log }
+  ct-timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --release --example ct_timing -- all 300 2>&1 | tee ct.log
+      - run: CT_CONTROL=1 cargo run --release --example ct_timing -- mlkem 120 2>&1 | tee -a ct.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: ct-timing-log, path: ct.log }
+  ct-timing-arm64:
+    # arm64 hosted runners are available to public repositories only
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --release --example ct_timing -- all 300 2>&1 | tee ct.log
+      - run: CT_CONTROL=1 cargo run --release --example ct_timing -- mlkem 120 2>&1 | tee -a ct.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: ct-timing-log-arm64, path: ct.log }
+  test-arm64:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: FOURFOLD_INSECURE_KDF=1 cargo test --release
+      - run: sudo apt-get update -q && sudo apt-get install -y -q valgrind
+      - run: cargo build --release --manifest-path ct/Cargo.toml
+      - run: valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 --suppressions=ct/valgrind.supp -s ct/target/release/fourfold-ctgrind

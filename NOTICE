@@ -1,0 +1,13 @@
+fourfold
+Copyright 2026 fourfold contributors
+
+Licensed under Apache-2.0 OR MIT (see LICENSE-APACHE, LICENSE-MIT).
+
+Third-party code included in this repository:
+
+1. hqc-kem 0.1.0-rc.0 (vendor/hqc-kem)
+   https://github.com/RustCrypto/KEMs
+   Licensed under MIT OR Apache-2.0. Modified, see vendor/hqc-kem/PATCHES.md.
+
+2. Test vectors (tests/kat): NIST ACVP-Server, microsoft/PQCrypto-LWEKE (FrodoKEM), pqc-hqc (HQC),
+   RFC 7748, RFC 8032, Project Wycheproof (C2SP, Apache-2.0). Sources in tests/kat/README.md.

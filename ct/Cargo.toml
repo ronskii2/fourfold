@@ -1,0 +1,15 @@
+[package]
+name = "fourfold-ctgrind"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "ctgrind check: Valgrind memcheck reports secret-dependent branches and memory indices in decapsulation"
+
+[dependencies]
+fourfold = { path = "..", features = ["ct-regions"] }
+crabgrind = "0.6"
+
+[profile.release]
+debug = true
+
+[workspace]

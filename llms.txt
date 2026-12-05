@@ -1,0 +1,23 @@
+# fourfold
+
+> Paranoid hybrid file encryption and signatures in pure Rust, for the "what if one whole family of cryptography falls?" scenario. Encryption (suite FF1) needs X448 + ML-KEM-1024 + FrodoKEM-1344 + HQC-256 (+ optional Argon2id passphrase) all broken at once; signatures (suite FS1) need Ed448 + ML-DSA-87 + SLH-DSA-SHAKE-256s all forged. 0.x preview: unaudited, format not frozen.
+
+Install: prebuilt Linux/macOS binaries with `SHA256SUMS` from GitHub Releases, or `cargo install --git https://github.com/ronskii2/fourfold --tag v0.1.0`.
+All commands are non-interactive when `--passphrase-file` is used; every failure exits non-zero with one generic error.
+
+## Agent Skill
+
+- [fourfold Skill](https://raw.githubusercontent.com/ronskii2/fourfold/main/skills/fourfold/SKILL.md): Safe, non-interactive procedure for AI coding agents to generate keys, encrypt to recipients, decrypt, sign and verify without leaking secrets.
+
+## Documentation
+
+- [README](https://raw.githubusercontent.com/ronskii2/fourfold/main/README.md): Why, design at a glance, what has been checked, what is not done, call for review, usage and sizes.
+- [Specification](https://raw.githubusercontent.com/ronskii2/fourfold/main/SPEC.md): Threat model, combiner, key derivation, binary format, payload, signatures, engineering rules, deviations and open issues.
+- [Security Policy](https://raw.githubusercontent.com/ronskii2/fourfold/main/SECURITY.md): Scope and private vulnerability reporting.
+- [Changelog](https://raw.githubusercontent.com/ronskii2/fourfold/main/CHANGELOG.md)
+
+## Evidence
+
+- [Known-answer tests](https://github.com/ronskii2/fourfold/blob/main/tests/kat.rs): NIST ACVP, upstream FrodoKEM/HQC, RFC 7748/8032, Wycheproof Ed448.
+- [ctgrind](https://github.com/ronskii2/fourfold/tree/main/ct): Valgrind memcheck with secret key bytes marked undefined during decapsulation.
+- [CI](https://github.com/ronskii2/fourfold/blob/main/.github/workflows/ci.yml): tests, cargo-deny, ctgrind, fuzzing, dudect-style timing on x86-64 and arm64.

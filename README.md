@@ -47,7 +47,7 @@ fall** and asks the attacker to break all of them. The price is size (~37.8 KB o
      ss₁,ct₁       ss₂,ct₂                  ss₃,ct₃              ss₄,ct₄          ss₅ (optional)
         └──────────────┴────────────────────────┼─────────────────┴──────────────────┘
                                                 ▼
-            wrap_key = SHAKE256(label ‖ suite ‖ ss₁…ss₅ ‖ ct₁…ct₄ ‖ pk₁…pk₄)      full-transcript combiner
+    wrap_inner ‖ wrap_outer = SHAKE256(label ‖ suite ‖ flags ‖ ss₁…ss₅ ‖ ct₁…ct₄ ‖ pk₁…pk₄)  full-transcript combiner
                                                 ▼
                          file_key ──► header MAC (KMAC256) ──► header_hash
                                                 ▼
@@ -59,8 +59,8 @@ fall** and asks the attacker to break all of them. The price is size (~37.8 KB o
   Every hash call is domain-separated with SP 800-185 `left_encode` labels.
 - **Payload:** two unrelated AEADs with independent keys, STREAM construction (64 KiB chunks, as in age), header hash
   in the AAD of every chunk. Plaintext is released only after both tags verify.
-- **Format:** fixed offsets only — no ASN.1/JSON/varints; one generic error for every decryption failure; implicit
-  rejection everywhere.
+- **Sign-then-encrypt (`--sign`) & anonymous stanzas (`--anonymous`):** optional header-bound FS1 signature encrypted inside the STREAM (prevents surreptitious forwarding and hides the signer from outsiders), and optional random stanza IDs so the header does not reveal who can decrypt.
+- **Format:** fixed offsets only — no ASN.1/JSON/varints; double-AEAD key wrap (`XChaCha20-Poly1305` inside `AES-256-GCM-SIV`, matching the payload); one generic error for every decryption failure; implicit rejection everywhere.
 - **Signatures (FS1):** Ed448 + ML-DSA-87 + SLH-DSA-SHAKE-256s over a message representative that contains both a
   SHAKE256 and a SHA-512 digest; all three must verify. SLH-DSA is the anchor — it rests only on the hash function.
 - **Memory safety:** `#![forbid(unsafe_code)]`; no C anywhere in the dependency tree (no liboqs, PQClean, OpenSSL,
@@ -91,8 +91,6 @@ All heavy checks run in [CI](.github/workflows/ci.yml).
 - HQC is a FIPS 207 **draft**; the `hqc-kem` crate is a release candidate, vendored with local changes that are
   being coordinated with its maintainers. The format will change if HQC does.
 - Dependencies contain Rust `unsafe` (SIMD intrinsics, slice casts).
-- Encryption does not authenticate the sender (sign separately; sign-then-encrypt is planned).
-- The header reveals recipient fingerprints (no anonymity mode).
 - Classic McEliece (the natural *unstructured* code-based layer) is not in FF1 — see SPEC §2 for why and for the
   planned FF2 suite.
 
@@ -145,7 +143,9 @@ fourfold list                              # fingerprints in the keyring
 
 fourfold encrypt -r ./friend.key.pub -r 3877640d1c2a9be1 -o backup.ff backup.tar   # .pub path or ≥16-hex fingerprint
 fourfold encrypt -p -r ./me.key.pub -o seed.ff seed.txt                           # + passphrase layer (Argon2id, 1 GiB)
+fourfold encrypt -a -s ./sign.key -r ./friend.key.pub -o msg.ff msg.txt           # anonymous stanzas + sign-then-encrypt
 fourfold decrypt -i me.key -o backup.tar backup.ff                                # output appears only on success
+fourfold decrypt -i friend.key -k ./sign.key.pub -o msg.txt msg.ff                # decrypt and verify embedded FS1 signature
 cat x | fourfold encrypt -r ./me.key.pub | fourfold decrypt -i me.key             # streams
 
 fourfold sig-keygen -o sign.key
@@ -159,7 +159,7 @@ files must not be readable by other users.
 | | size |
 |---|---|
 | public key | 30 381 bytes (≈41 KB PEM) |
-| header | 76 bytes + 37 821 bytes per recipient (+24 with a passphrase) |
+| header | 76 bytes + 37 837 bytes per recipient (+24 with a passphrase) |
 | payload overhead | 32 bytes per 64 KiB |
 | signature | 34 545 bytes |
 

@@ -85,6 +85,7 @@ impl KemSecret {
     fn wipe(&mut self) {
         self.x448.zeroize();
         *self.mlkem = mlkem1024::generate_key_pair([0u8; 64]);
+        core::hint::black_box(&*self.mlkem);
         self.frodo.0.zeroize();
         self.hqc.zeroize();
         crate::mem::scrub_stack();

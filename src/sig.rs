@@ -53,6 +53,46 @@ struct Expanded {
     slh: slh_dsa::SigningKey<Shake256s>,
 }
 
+impl Expanded {
+    fn public(&self) -> SigPublic {
+        let mut pk = Box::new([0u8; SIG_PK_LEN]);
+        pk[..ED_PK].copy_from_slice(self.ed.verifying_key().as_bytes());
+        let mvk: EncodedVerifyingKey<MlDsa87> = self.mldsa.verifying_key().encode();
+        pk[ED_PK..ED_PK + MLDSA_PK].copy_from_slice(&mvk);
+        let svk: &slh_dsa::VerifyingKey<Shake256s> = self.slh.as_ref();
+        pk[ED_PK + MLDSA_PK..].copy_from_slice(&svk.to_bytes());
+        SigPublic(pk)
+    }
+
+    fn sign_representative(&self, m: &[u8], ctx: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(SIG_LEN);
+        out.extend_from_slice(SIG_MAGIC);
+        out.extend_from_slice(&SUITE_FS1.to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+
+        let ed_sig = self.ed.sign_raw(m);
+        out.extend_from_slice(&ed_sig.to_bytes());
+
+        let seed = os_random::<64>();
+        let mut rng = ShakeRng::new(b"fourfold/v1/sign/mldsa87", &seed[..]);
+        let ml_sig = self
+            .mldsa
+            .expanded_key()
+            .sign_randomized(m, ctx, &mut rng)
+            .map_err(|_| Error::BadParams("ML-DSA signing failed"))?;
+        out.extend_from_slice(&ml_sig.encode());
+
+        let opt = shake256_secret::<32>(&[b"fourfold/v1/sign/slhdsa", &seed[..]]);
+        let slh_sig = self
+            .slh
+            .try_sign_with_context(m, ctx, Some(&opt[..]))
+            .map_err(|_| Error::BadParams("SLH-DSA signing failed"))?;
+        out.extend_from_slice(&slh_sig.to_bytes());
+        debug_assert_eq!(out.len(), SIG_LEN);
+        Ok(out)
+    }
+}
+
 fn lbl(n: &str) -> Vec<u8> {
     format!("fourfold/v1/sigkeygen/{n}").into_bytes()
 }
@@ -92,49 +132,39 @@ impl SigSecret {
 
     pub fn public(&self) -> SigPublic {
         let e = self.expand();
-        let mut pk = Box::new([0u8; SIG_PK_LEN]);
-        pk[..ED_PK].copy_from_slice(e.ed.verifying_key().as_bytes());
-        let mvk: EncodedVerifyingKey<MlDsa87> = e.mldsa.verifying_key().encode();
-        pk[ED_PK..ED_PK + MLDSA_PK].copy_from_slice(&mvk);
-        let svk: &slh_dsa::VerifyingKey<Shake256s> = e.slh.as_ref();
-        pk[ED_PK + MLDSA_PK..].copy_from_slice(&svk.to_bytes());
-        SigPublic(pk)
+        let pk = e.public();
+        drop(e);
+        crate::mem::scrub_stack();
+        pk
     }
 
     /// Sign the message read from `r`. ML-DSA and SLH-DSA are hedged with fresh OS randomness.
     pub fn sign<R: Read + ?Sized>(&self, r: &mut R) -> Result<Vec<u8>, Error> {
-        let pk = self.public();
         let digest = hash_message(r)?;
-        let m = representative(&pk, &digest);
         let e = self.expand();
-
-        let mut out = Vec::with_capacity(SIG_LEN);
-        out.extend_from_slice(SIG_MAGIC);
-        out.extend_from_slice(&SUITE_FS1.to_be_bytes());
-        out.extend_from_slice(&[0, 0]);
-
-        let ed_sig = e.ed.sign_raw(&m);
-        out.extend_from_slice(&ed_sig.to_bytes());
-
-        let seed = os_random::<64>();
-        let mut rng = ShakeRng::new(b"fourfold/v1/sign/mldsa87", &seed[..]);
-        let ml_sig = e
-            .mldsa
-            .expanded_key()
-            .sign_randomized(&m, SIG_CTX, &mut rng)
-            .map_err(|_| Error::BadParams("ML-DSA signing failed"))?;
-        out.extend_from_slice(&ml_sig.encode());
-
-        let opt = shake256_secret::<32>(&[b"fourfold/v1/sign/slhdsa", &seed[..]]);
-        let slh_sig = e
-            .slh
-            .try_sign_with_context(&m, SIG_CTX, Some(&opt[..]))
-            .map_err(|_| Error::BadParams("SLH-DSA signing failed"))?;
-        out.extend_from_slice(&slh_sig.to_bytes());
+        let pk = e.public();
+        let m = representative(&pk, &digest);
+        let out = e.sign_representative(&m, SIG_CTX);
         drop(e);
         crate::mem::scrub_stack();
-        debug_assert_eq!(out.len(), SIG_LEN);
-        Ok(out)
+        out
+    }
+
+    /// Sign a pre-hashed message bound to an encryption `header_hash` (sign-then-encrypt, SPEC §7).
+    /// Returns `(signer_fingerprint, signature)`.
+    pub(crate) fn sign_bound_digest(
+        &self,
+        header_hash: &[u8; 32],
+        digest: &[u8; 128],
+    ) -> Result<([u8; 32], Vec<u8>), Error> {
+        let e = self.expand();
+        let pk = e.public();
+        let fpr = pk.fingerprint();
+        let m = representative_bound(&pk, header_hash, digest);
+        let out = e.sign_representative(&m, SIG_ENC_CTX);
+        drop(e);
+        crate::mem::scrub_stack();
+        Ok((fpr, out?))
     }
 }
 
@@ -198,11 +228,33 @@ impl SigPublic {
         }
         let digest = hash_message(r)?;
         let m = representative(self, &digest);
+        self.verify_representative(&m, SIG_CTX, sig)
+    }
+
+    /// Verify a sign-then-encrypt signature bound to `header_hash` over a pre-hashed plaintext.
+    pub(crate) fn verify_bound_digest(
+        &self,
+        header_hash: &[u8; 32],
+        digest: &[u8; 128],
+        sig: &[u8],
+    ) -> Result<(), Error> {
+        if sig.len() != SIG_LEN
+            || &sig[..8] != SIG_MAGIC
+            || sig[8..10] != SUITE_FS1.to_be_bytes()
+            || sig[10..12] != [0, 0]
+        {
+            return Err(Error::BadSignature);
+        }
+        let m = representative_bound(self, header_hash, digest);
+        self.verify_representative(&m, SIG_ENC_CTX, sig)
+    }
+
+    fn verify_representative(&self, m: &[u8], ctx: &[u8], sig: &[u8]) -> Result<(), Error> {
         let (ed_s, rest) = sig[12..].split_at(ED_SIG);
         let (ml_s, slh_s) = rest.split_at(MLDSA_SIG);
         let pk = &self.0[..];
 
-        let ed_ok = ed448_verify(&pk[..ED_PK], ed_s, &m);
+        let ed_ok = ed448_verify(&pk[..ED_PK], ed_s, m);
 
         let ml_ok = (|| {
             let vk_enc =
@@ -210,14 +262,14 @@ impl SigPublic {
             let vk = ml_dsa::VerifyingKey::<MlDsa87>::decode(&vk_enc);
             let s_enc = EncodedSignature::<MlDsa87>::try_from(ml_s).ok()?;
             let s = ml_dsa::Signature::<MlDsa87>::decode(&s_enc)?;
-            vk.verify_with_context(&m, SIG_CTX, &s).then_some(())
+            vk.verify_with_context(m, ctx, &s).then_some(())
         })()
         .is_some();
 
         let slh_ok = (|| {
             let vk = slh_dsa::VerifyingKey::<Shake256s>::try_from(&pk[ED_PK + MLDSA_PK..]).ok()?;
             let s = slh_dsa::Signature::<Shake256s>::try_from(slh_s).ok()?;
-            vk.try_verify_with_context(&m, SIG_CTX, &s).ok()
+            vk.try_verify_with_context(m, ctx, &s).ok()
         })()
         .is_some();
 
@@ -231,28 +283,48 @@ impl SigPublic {
 
 /// `SHAKE256(m, 64) ‖ SHA-512(m)`: two unrelated hash constructions (Keccak sponge and SHA-2 Merkle–Damgård), so a
 /// single SHAKE256 collision no longer forges all three signatures (review B5).
-/// Context string for ML-DSA and SLH-DSA (FIPS 204/205 `ctx`).
+/// Context string for detached ML-DSA and SLH-DSA signatures (FIPS 204/205 `ctx`).
 const SIG_CTX: &[u8] = b"fourfold/v1/FS1";
+/// Context string for sign-then-encrypt ML-DSA and SLH-DSA signatures (distinct domain).
+const SIG_ENC_CTX: &[u8] = b"fourfold/v1/FS1-ENC";
+
+/// Streaming dual hasher producing `SHAKE256(m, 64) ‖ SHA-512(m)`.
+pub(crate) struct DualHasher {
+    shake: Shake256,
+    sha512: sha2::Sha512,
+}
+
+impl DualHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            shake: Shake256::default(),
+            sha512: <sha2::Sha512 as sha2::Digest>::new(),
+        }
+    }
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.shake.update(data);
+        sha2::Digest::update(&mut self.sha512, data);
+    }
+    pub(crate) fn finalize(self) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        self.shake.finalize_xof().read(&mut out[..64]);
+        out[64..].copy_from_slice(&sha2::Digest::finalize(self.sha512));
+        out
+    }
+}
 
 fn hash_message<R: Read + ?Sized>(r: &mut R) -> Result<[u8; 128], Error> {
-    let mut h = Shake256::default();
-    let mut h2 = <sha2::Sha512 as sha2::Digest>::new();
+    let mut h = DualHasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                h.update(&buf[..n]);
-                sha2::Digest::update(&mut h2, &buf[..n]);
-            }
+            Ok(n) => h.update(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    let mut out = [0u8; 128];
-    h.finalize_xof().read(&mut out[..64]);
-    out[64..].copy_from_slice(&sha2::Digest::finalize(h2));
-    Ok(out)
+    Ok(h.finalize())
 }
 
 /// `M' = "fourfold/v1/sig" || suite || SHAKE256(pk_all, 64) || SHAKE256(message, 64) || SHA-512(message)`.
@@ -262,6 +334,18 @@ fn representative(pk: &SigPublic, digest: &[u8; 128]) -> Vec<u8> {
     m.extend_from_slice(b"fourfold/v1/sig");
     m.extend_from_slice(&SUITE_FS1.to_be_bytes());
     m.extend_from_slice(&pk_hash);
+    m.extend_from_slice(digest);
+    m
+}
+
+/// `M' = "fourfold/v1/sig-enc" || suite || SHAKE256(pk_all, 64) || header_hash || SHAKE256(message, 64) || SHA-512(message)`.
+fn representative_bound(pk: &SigPublic, header_hash: &[u8; 32], digest: &[u8; 128]) -> Vec<u8> {
+    let pk_hash = shake256::<64>(&[b"fourfold/v1/sig/pk", &pk.0[..]]);
+    let mut m = Vec::with_capacity(19 + 2 + 64 + 32 + 128);
+    m.extend_from_slice(b"fourfold/v1/sig-enc");
+    m.extend_from_slice(&SUITE_FS1.to_be_bytes());
+    m.extend_from_slice(&pk_hash);
+    m.extend_from_slice(header_hash);
     m.extend_from_slice(digest);
     m
 }

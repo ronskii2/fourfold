@@ -45,7 +45,9 @@ Tell the user where the secret key lives and that losing it loses the data; sugg
 ```sh
 fourfold encrypt -r ./friend.key.pub -r <16+ hex fingerprint> -o backup.ff backup.tar
 fourfold encrypt --passphrase-file /dev/fd/3 -r ./me.key.pub -o seed.ff seed.txt 3< <passphrase source>
+fourfold encrypt -a -s ./sign.key -r ./friend.key.pub -o msg.ff msg.txt   # anonymous stanzas + sign-then-encrypt
 fourfold decrypt -i me.key -o backup.tar backup.ff
+fourfold decrypt -i friend.key -k ./sign.key.pub -o msg.txt msg.ff        # decrypt and verify embedded FS1 signature
 ```
 
 Every decryption failure (wrong key, wrong passphrase, tampering, truncation) gives the same generic error by design.

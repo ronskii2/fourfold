@@ -7,7 +7,9 @@ is frozen only after external review and a final FIPS 207 (HQC).
 
 fourfold encrypts files to one or more recipients and signs data so that an attacker must break **every** layer
 to read anything, and every layer of the signature to forge one. Encryption alone does **not** authenticate the
-sender (anyone with your public key can create a file for you); sign-then-encrypt is planned. It is meant for long-lived secrets: backups, key material, seed phrases, archives.
+sender (anyone with your public key can create a file for you); use sign-then-encrypt (`--sign` / `FLAG_SIGNED`, §7)
+to authenticate the sender and bind the signature to the exact encrypted header. It is meant for long-lived secrets:
+backups, key material, seed phrases, archives.
 
 Assumed adversary (December 2026):
 
@@ -56,15 +58,16 @@ component that loses IND-CCA2 (ciphertext malleable without changing its shared 
 the combined key.
 
 ```
-wrap_key = SHAKE256(
-    "fourfold/v1/combiner" || suite_id ||
+wrap_inner || wrap_outer = SHAKE256(
+    "fourfold/v1/combiner" || suite_id || flags ||
     ss_1 || ss_2 || ss_3 || ss_4 || ss_5 ||
     ct_1 || ct_2 || ct_3 || ct_4 ||
     pk_1 || pk_2 || pk_3 || pk_4 ,
-    32 bytes)
+    64 bytes)
 ```
 
 - For a given `suite_id` every `ss_i`, `ct_i`, `pk_i` has a fixed length, so plain concatenation is unambiguous.
+  `flags` (1 byte, §5) is bound into the combiner so header mode bits cannot be toggled.
 - `ss_5` is the 32-byte Argon2id output when a passphrase is set, otherwise absent (the suite id differs: `FF1` /
   `FF1P`).
 - For X448, `ss_1` is the raw X448 output, `ct_1` the ephemeral public key; the transcript binds both public keys.
@@ -100,19 +103,19 @@ No ASN.1, JSON, Protobuf or any variable-length parsing; every offset is compute
 
 ```
 offset size  field
-0      8     magic "FOURFLD\x01"
+0      8     magic "FOURFLD\x02"
 8      2     suite id (u16 BE): 0x0001 = FF1, 0x0002 = FF1P (with passphrase)
 10     1     recipient count n (1..=16)
-11     1     reserved, must be 0
+11     1     flags bitmask: 0x01 = anonymous stanzas, 0x02 = sign-then-encrypt; upper bits must be 0
 12     32    file nonce (random)
 [FF1P] 16    Argon2id salt
        4     m_cost in KiB (u32 BE)    1 t_cost    1 p_cost    2 reserved (0)
-then n × stanza (37 821 bytes each):
-       32    recipient id = fingerprint of the recipient public key
+then n × stanza (37 837 bytes each):
+       32    recipient id = fingerprint of the recipient public key (or SHAKE256("fourfold/v1/anon-rid" || stanza_rand, 32) when 0x01 is set)
        37741 ct_X448 (56) || ct_ML-KEM (1568) || ct_Frodo (21696) || ct_HQC (14421)
-       48    wrapped file key = ChaCha20-Poly1305(key = wrap_key, nonce = 0^12, file_key 32 B)
+       64    wrapped file key = AES-256-GCM-SIV(wrap_outer, 0^12, XChaCha20-Poly1305(wrap_inner, 0^24, file_key 32 B, aad = file_nonce), aad = file_nonce)
 then   32    header MAC = KMAC256(K = mac_key, X = all preceding header bytes, L = 256, S = "fourfold/v1/header")
-then   payload (STREAM, §6)
+then   payload (STREAM, §6; when flag 0x02 is set, plaintext is followed inside STREAM by signer_fpr (32) || FS1 sig)
 ```
 
 Key schedule:
@@ -123,11 +126,13 @@ header_hash = SHAKE256("fourfold/v1/hdr"     || whole header including the MAC, 
 k_inner || k_outer = SHAKE256("fourfold/v1/payload" || file_nonce || file_key || header_hash, 64)
 ```
 
-Decryption: read the 12-byte prefix, check magic/suite/n/reserved, read exactly `header_len(suite, n)` bytes;
-check Argon2 bounds (m ≤ 2 GiB, t ≤ 8, p ≤ 4, m ≥ 8p) **before** running Argon2; derive `ss_5` if FF1P; process
-only stanzas whose recipient id equals the own fingerprint (no match → generic error, no trial decryption);
-decapsulate K1–K4, combine, unwrap the file key; verify the header MAC; only then touch the payload. Any failure →
-one generic error. Argon2 defaults: m = 1 GiB, t = 4, p = 1.
+Decryption: read the 12-byte prefix, check magic/suite/n/flags, read exactly `header_len(suite, n)` bytes;
+check Argon2 bounds (m ≤ 2 GiB, t ≤ 8, p ≤ 4, m ≥ 8p) **before** running Argon2. In normal mode (`flags & 0x01 == 0`),
+locate the matching stanza by fingerprint before running Argon2 (no match → generic error, no trial decryption). In
+anonymous mode (`flags & 0x01 != 0`), run Argon2 once (if FF1P) and trial-decrypt every stanza `0..n` without early
+exit so the matching slot index is not leaked by timing. Decapsulate K1–K4, combine, double-AEAD unwrap the file key;
+verify the header MAC; only then touch the payload. Any decryption failure → one generic error. Argon2 defaults:
+m = 1 GiB, t = 4, p = 1.
 
 ## 6. Payload: double encryption, header-bound
 
@@ -146,8 +151,8 @@ aad = header_hash)` — 32 bytes of tags per chunk.
 
 ## 7. Signatures (suite FS1, logical AND)
 
-Ed448 (RFC 8032) + ML-DSA-87 (FIPS 204) + SLH-DSA-SHAKE-256s (FIPS 205). Signatures are separate from encryption
-in v1 (no sign-then-encrypt combination).
+Ed448 (RFC 8032) + ML-DSA-87 (FIPS 204) + SLH-DSA-SHAKE-256s (FIPS 205). FS1 is available both as detached
+signatures (`fourfold sign` / `verify`) and as streaming **sign-then-encrypt** (`fourfold encrypt --sign`, `FLAG_SIGNED = 0x02`).
 
 - Keys: 32-byte master seed; `SHAKE256("fourfold/v1/sigkeygen/" || name || master, len)` → Ed448 secret (57 B),
   ML-DSA-87 seed ξ (32 B), SLH-DSA `SK.seed || SK.prf || PK.seed` (96 B). PEM files
@@ -159,6 +164,17 @@ in v1 (no sign-then-encrypt combination).
   randomness.
 - Signature file (binary, 34 545 bytes): `"FOURSIG\x01" || suite (u16 BE) || 0x0000 || sig_Ed448 (114) ||
   sig_ML-DSA-87 (4627) || sig_SLH-DSA (29792)`. Verification always checks all three and returns their AND.
+- **Sign-then-encrypt (`FLAG_SIGNED = 0x02`):** during single-pass encryption, plaintext is hashed with the same
+  dual hasher (`SHAKE256(plaintext, 64) || SHA-512(plaintext)`). At EOF, the sender signs the header-bound
+  representative `M'_enc = "fourfold/v1/sig-enc" || suite || SHAKE256(L || pk_all, 64) || header_hash ||
+  SHAKE256(plaintext, 64) || SHA-512(plaintext)` with ML-DSA/SLH-DSA context `"fourfold/v1/FS1-ENC"` (distinct domain
+  from detached signatures), and appends `signer_fpr (32 B) || sig (34 545 B)` inside the encrypted STREAM. Binding
+  `header_hash` defeats surreptitious forwarding (a recipient cannot re-encrypt the plaintext + signature under a new
+  header to another recipient), works identically with anonymous stanzas, and keeps the signer's identity and
+  signature confidential from outsiders. On decrypt, if the caller specifies a signer public key (`--verify-key`),
+  unsigned files are rejected (`Error::BadSignature`, no downgrade); if the file is signed and no signer key is
+  provided, decryption fails with `Error::NeedSigner`. The CLI writes to a `.partial` file and publishes only after
+  all three signatures verify.
 - **SLH-DSA is the anchor:** its security rests only on the hash function (SHAKE256), so it survives any algebraic
   break of curves or lattices. Keccak (SHAKE256) remains a single point of failure for the combiner, KDF, MAC and
 for SLH-DSA/ML-DSA/Ed448 internals; the message digest additionally uses SHA-512.
@@ -206,7 +222,7 @@ for SLH-DSA/ML-DSA/Ed448 internals; the message digest additionally uses SHA-512
 | ML-KEM-1024 | 1 568 | 1 568 |
 | FrodoKEM-1344-SHAKE | 21 520 | 21 696 |
 | HQC-256 | 7 237 | 14 421 |
-| **FF1 per recipient** | **30 381** | **37 821** stanza (32 id + 37 741 ct + 48 wrapped key) |
+| **FF1 per recipient** | **30 381** | **37 837** stanza (32 id + 37 741 ct + 64 double-wrapped key) |
 | FF1 fixed header | | 76 bytes (FF1) / 100 bytes (FF1P) + 32 bytes per 64 KiB chunk |
 | **FS1** | **2 713** (57 + 2 592 + 64) | **34 545** signature file |
 
@@ -251,6 +267,12 @@ Fine for files and archives; not intended for per-packet network use.
 16. **Vendored `hqc-kem`** (`vendor/hqc-kem`, crates.io `0.1.0-rc.0` with local changes, `PATCHES.md`): the
    changes are being coordinated with the upstream maintainers and will be described after coordinated disclosure.
    Output is unchanged: all 100 official HQC-256 KAT vectors match.
+17. **Draft v2 format (`FOURFLD\x02`):** `file_key` is now wrapped with the same double-AEAD cascade as the payload
+   (`XChaCha20-Poly1305` inside `AES-256-GCM-SIV`, independent keys from a 64-byte combiner output, `aad = file_nonce`)
+   so a break of ChaCha20 alone cannot recover `file_key` and bypass the outer AES-256-GCM-SIV layer. Byte 11 became
+   the header `flags` bitmask (`0x01` anonymous stanzas, `0x02` header-bound sign-then-encrypt), mixed into the
+   combiner. `KemSecret::wipe` uses `core::hint::black_box` after overwriting the libcrux ML-KEM pair to prevent
+   dead-store elimination on drop. `SigSecret::sign` expands keys once instead of twice.
 
 ## 11. Open issues and evidence (2026-12-05)
 
@@ -282,5 +304,5 @@ Still open:
 - Dependencies contain Rust `unsafe` (libcrux SIMD, `hqc-kem` PCLMULQDQ, `frodo-kem` slice casts); no C.
 - `hqc-kem` is `0.1.0-rc.0` (FIPS 207 draft), vendored with local changes (§10.16).
 - Copies made inside libcrux during by-value calls are not guaranteed wiped.
-- Recipient fingerprints in the header reveal who can decrypt (no anonymity mode yet).
+- Non-anonymous headers still reveal recipient fingerprints (use `--anonymous` when recipient privacy matters).
 - External cryptographic review before any "1.0" or public recommendation.

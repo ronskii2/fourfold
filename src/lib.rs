@@ -28,6 +28,8 @@ pub enum Error {
     BadParams(&'static str),
     /// A passphrase is required to decrypt this file.
     NeedPassphrase,
+    /// This file is signed; a signer public key is required to verify it.
+    NeedSigner,
     /// Signature verification failed.
     BadSignature,
     /// I/O error.
@@ -42,6 +44,9 @@ impl fmt::Display for Error {
             Error::BadEncoding => f.write_str("malformed key encoding or checksum mismatch"),
             Error::BadParams(m) => write!(f, "invalid parameters: {m}"),
             Error::NeedPassphrase => f.write_str("this file requires a passphrase"),
+            Error::NeedSigner => {
+                f.write_str("this file is signed; pass a signer public key to verify it")
+            }
             Error::BadSignature => f.write_str("signature verification failed"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
         }

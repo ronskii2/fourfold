@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fourfold::Error;
-use fourfold::format::{self, Argon2Params};
+use fourfold::format::{self, Argon2Params, DecryptOptions, EncryptOptions};
 use fourfold::keys::{PublicKey, SecretKey, fingerprint_hex};
 use fourfold::sig::{SigPublic, SigSecret};
 use zeroize::Zeroizing;
@@ -33,12 +33,15 @@ enum Cmd {
         recipients: Vec<String>,
         passphrase: bool,
         passphrase_file: Option<PathBuf>,
+        sign: Option<PathBuf>,
+        anonymous: bool,
         output: Option<PathBuf>,
         input: Option<PathBuf>,
     },
     Decrypt {
         identity: PathBuf,
         passphrase_file: Option<PathBuf>,
+        verify_key: Option<String>,
         output: Option<PathBuf>,
         input: Option<PathBuf>,
     },
@@ -138,6 +141,18 @@ const SPECS: &[Spec] = &[
                 "Read the passphrase (first line) from this file, e.g. /dev/fd/3 or a FIFO; implies --passphrase",
             ),
             Opt(
+                Some('s'),
+                "sign",
+                true,
+                "FS1 signing secret key file (sign-then-encrypt, bound to header)",
+            ),
+            Opt(
+                Some('a'),
+                "anonymous",
+                false,
+                "Hide recipient fingerprints in the header (anonymous stanzas)",
+            ),
+            Opt(
                 Some('o'),
                 "output",
                 true,
@@ -156,6 +171,12 @@ const SPECS: &[Spec] = &[
                 "passphrase-file",
                 true,
                 "Read the passphrase (first line) from this file instead of prompting",
+            ),
+            Opt(
+                Some('k'),
+                "verify-key",
+                true,
+                "Expected signer: path to an FS1 .pub file or a fingerprint from the keyring (required for signed files)",
             ),
             Opt(
                 Some('o'),
@@ -401,16 +422,29 @@ fn parse_args(args: Vec<OsString>) -> Result<Parse, String> {
                 recipients,
                 passphrase: p.flag("passphrase"),
                 passphrase_file: p.last("passphrase-file"),
+                sign: p.last("sign"),
+                anonymous: p.flag("anonymous"),
                 output: p.last("output"),
                 input,
             }
         }
-        "decrypt" => Cmd::Decrypt {
-            identity: p.need("identity")?,
-            passphrase_file: p.last("passphrase-file"),
-            output: p.last("output"),
-            input,
-        },
+        "decrypt" => {
+            let verify_key = match p.last("verify-key") {
+                Some(v) => Some(
+                    v.into_os_string()
+                        .into_string()
+                        .map_err(|_| "--verify-key: not valid UTF-8".to_string())?,
+                ),
+                None => None,
+            };
+            Cmd::Decrypt {
+                identity: p.need("identity")?,
+                passphrase_file: p.last("passphrase-file"),
+                verify_key,
+                output: p.last("output"),
+                input,
+            }
+        }
         "sig-keygen" => Cmd::SigKeygen {
             output: p
                 .last("output")
@@ -796,6 +830,8 @@ fn run(cmd: Cmd) -> Result<(), String> {
             recipients,
             passphrase: use_pass,
             passphrase_file,
+            sign,
+            anonymous,
             output,
             input,
         } => {
@@ -806,17 +842,28 @@ fn run(cmd: Cmd) -> Result<(), String> {
             for r in &rcpts {
                 eprintln!("fourfold: recipient {}", fingerprint_hex(&r.fingerprint()));
             }
+            let signer = match sign {
+                Some(path) => {
+                    let sk = SigSecret::from_pem(&read_secret_text(&path)?).map_err(err)?;
+                    Some(sk)
+                }
+                None => None,
+            };
             let pass = if use_pass || passphrase_file.is_some() {
-                Some(passphrase(passphrase_file.is_none(), &passphrase_file)?)
+                let p = passphrase(passphrase_file.is_none(), &passphrase_file)?;
+                Some((p, argon2_params()))
             } else {
                 None
             };
-            let params = argon2_params();
             let mut inp = open_input(&input)?;
             with_output(&output, |w| {
-                format::encrypt(
+                format::encrypt_opts(
                     &rcpts,
-                    pass.as_ref().map(|p| (p.as_bytes(), params)),
+                    &EncryptOptions {
+                        passphrase: pass.as_ref().map(|(p, params)| (p.as_bytes(), *params)),
+                        signer: signer.as_ref(),
+                        anonymous,
+                    },
                     &mut inp,
                     w,
                 )
@@ -825,9 +872,14 @@ fn run(cmd: Cmd) -> Result<(), String> {
         Cmd::Decrypt {
             identity,
             passphrase_file,
+            verify_key,
             output,
             input,
         } => {
+            let expected_signer = match verify_key {
+                Some(k) => Some(resolve(&k, SigPublic::from_pem, SigPublic::fingerprint)?),
+                None => None,
+            };
             let sk = SecretKey::from_pem(&read_secret_text(&identity)?).map_err(err)?;
             let kem = sk.expand();
             if !kem.memory_locked() {
@@ -839,6 +891,9 @@ fn run(cmd: Cmd) -> Result<(), String> {
             let mut prefix = vec![0u8; 12];
             let n = read_up_to(&mut inp, &mut prefix)?;
             prefix.truncate(n);
+            if format::is_signed(&prefix) && expected_signer.is_none() {
+                return fail(Error::NeedSigner.to_string());
+            }
             let pass = if format::needs_passphrase(&prefix) {
                 Some(passphrase(false, &passphrase_file)?)
             } else {
@@ -846,8 +901,22 @@ fn run(cmd: Cmd) -> Result<(), String> {
             };
             let mut chained = Cursor::new(prefix).chain(inp);
             with_output(&output, |w| {
-                format::decrypt(&kem, pass.as_ref().map(|p| p.as_bytes()), &mut chained, w)
+                format::decrypt_opts(
+                    &kem,
+                    &DecryptOptions {
+                        passphrase: pass.as_ref().map(|p| p.as_bytes()),
+                        signer: expected_signer.as_ref(),
+                    },
+                    &mut chained,
+                    w,
+                )
             })?;
+            if let Some(pk) = &expected_signer {
+                eprintln!(
+                    "fourfold: verified signature ({})",
+                    fingerprint_hex(&pk.fingerprint())
+                );
+            }
         }
         Cmd::SigKeygen { output, public } => {
             let pub_path =

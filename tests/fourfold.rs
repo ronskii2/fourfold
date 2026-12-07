@@ -1,7 +1,10 @@
 use std::io::Cursor;
 
 use fourfold::Error;
-use fourfold::format::{self, Argon2Params, EncryptRandomness, STANZA_LEN, header_len};
+use fourfold::format::{
+    self, Argon2Params, DecryptOptions, EncryptOptions, EncryptRandomness, SIGNED_TRAILER_LEN,
+    STANZA_LEN, header_len,
+};
 use fourfold::kem::{CT_LEN, KemSecret};
 use fourfold::keys::{PublicKey, SecretKey};
 use fourfold::sig::{ED_SIG, MLDSA_SIG, SIG_LEN, SigSecret};
@@ -139,7 +142,7 @@ fn tamper_every_region() {
             ("magic", 0),
             ("suite", 9),
             ("count", 10),
-            ("reserved", 11),
+            ("flags", 11),
             ("file nonce", 20),
         ];
         if pass.is_some() {
@@ -160,7 +163,8 @@ fn tamper_every_region() {
                 ("ct frodo", b + 32 + 56 + 1568 + 10),
                 ("ct hqc", b + 32 + 56 + 1568 + 21696 + 10),
                 ("wrapped key", b + 32 + CT_LEN + 5),
-                ("wrapped tag", b + 32 + CT_LEN + 40),
+                ("wrapped inner tag", b + 32 + CT_LEN + 40),
+                ("wrapped outer tag", b + 32 + CT_LEN + 58),
             ]);
         }
         offsets.extend([
@@ -206,9 +210,215 @@ fn wrong_key_and_garbage() {
     expect_fail(
         &wrong,
         None,
-        b"FOURFLD\x01\x00\x01\x01\x00",
+        b"FOURFLD\x02\x00\x01\x01\x00",
         "header only prefix",
     );
+    // Reject old draft v1 magic cleanly with generic Decrypt error.
+    expect_fail(&wrong, None, b"FOURFLD\x01\x00\x01\x01\x00", "old v1 magic");
+}
+
+#[test]
+fn anonymous_stanzas_hide_fingerprints_and_decrypt() {
+    let keys: Vec<_> = (30..33).map(key).collect();
+    let pks: Vec<_> = keys.iter().map(|(_, p)| p.clone()).collect();
+    let pt = data(70_000);
+    let mut ct = Vec::new();
+    format::encrypt_opts(
+        &pks,
+        &EncryptOptions {
+            passphrase: Some((b"secret-pass", FAST)),
+            signer: None,
+            anonymous: true,
+        },
+        &mut Cursor::new(&pt),
+        &mut ct,
+    )
+    .unwrap();
+    assert!(format::is_anonymous(&ct[..12]));
+    assert!(!format::is_signed(&ct[..12]));
+    // None of the recipient fingerprints may appear anywhere in the ciphertext header.
+    let hl = header_len(format::SUITE_FF1P, pks.len());
+    for pk in &pks {
+        let fpr = pk.fingerprint();
+        assert!(
+            !ct[..hl].windows(fpr.len()).any(|w| w == fpr),
+            "recipient fingerprint leaked in anonymous header"
+        );
+    }
+    // Every intended recipient decrypts cleanly.
+    for (k, _) in &keys {
+        let mut out = Vec::new();
+        format::decrypt_opts(
+            k,
+            &DecryptOptions {
+                passphrase: Some(b"secret-pass"),
+                signer: None,
+            },
+            &mut Cursor::new(&ct),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, pt);
+    }
+    // Outsider fails with generic Error::Decrypt.
+    let (outsider, _) = key(98);
+    let mut out = Vec::new();
+    assert!(matches!(
+        format::decrypt_opts(
+            &outsider,
+            &DecryptOptions {
+                passphrase: Some(b"secret-pass"),
+                signer: None,
+            },
+            &mut Cursor::new(&ct),
+            &mut out,
+        ),
+        Err(Error::Decrypt)
+    ));
+    // Tampering with anonymous rid is caught by header MAC.
+    let mut bad_rid = ct.clone();
+    bad_rid[12 + 32 + 24 + 5] ^= 0x01;
+    let mut out = Vec::new();
+    assert!(matches!(
+        format::decrypt_opts(
+            &keys[0].0,
+            &DecryptOptions {
+                passphrase: Some(b"secret-pass"),
+                signer: None,
+            },
+            &mut Cursor::new(&bad_rid),
+            &mut out,
+        ),
+        Err(Error::Decrypt)
+    ));
+}
+
+#[test]
+fn sign_then_encrypt_roundtrip_and_security() {
+    let (k1, pk1) = key(40);
+    let (k2, pk2) = key(41);
+    let alice = SigSecret::from_master([51u8; 32]);
+    let alice_pk = alice.public();
+    let mallory_pk = SigSecret::from_master([52u8; 32]).public();
+
+    // Test boundary sizes around chunk size (64 KiB) and trailer size (34 577 B).
+    for (n, anon) in [
+        (0usize, false),
+        (1, false),
+        (1000, true),
+        (64 * 1024, false),
+        (200_001, true),
+    ] {
+        let pt = data(n);
+        let mut ct = Vec::new();
+        format::encrypt_opts(
+            &[pk1.clone(), pk2.clone()],
+            &EncryptOptions {
+                passphrase: None,
+                signer: Some(&alice),
+                anonymous: anon,
+            },
+            &mut Cursor::new(&pt),
+            &mut ct,
+        )
+        .unwrap();
+        assert!(format::is_signed(&ct[..12]));
+        assert_eq!(format::is_anonymous(&ct[..12]), anon);
+
+        // Verify expected total length includes the encrypted trailer inside STREAM.
+        let inner_len = n + SIGNED_TRAILER_LEN;
+        let chunks = inner_len.div_ceil(64 * 1024);
+        assert_eq!(
+            ct.len(),
+            header_len(format::SUITE_FF1, 2) + inner_len + 32 * chunks,
+            "signed size {n}"
+        );
+
+        // Both recipients verify Alice's signature.
+        for k in [&k1, &k2] {
+            let mut out = Vec::new();
+            format::decrypt_opts(
+                k,
+                &DecryptOptions {
+                    passphrase: None,
+                    signer: Some(&alice_pk),
+                },
+                &mut Cursor::new(&ct),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(out, pt, "decrypt size {n}");
+        }
+
+        // Omitting signer on a signed file fails with NeedSigner.
+        let mut out = Vec::new();
+        assert!(matches!(
+            format::decrypt_opts(
+                &k1,
+                &DecryptOptions::default(),
+                &mut Cursor::new(&ct),
+                &mut out
+            ),
+            Err(Error::NeedSigner)
+        ));
+
+        // Wrong expected signer fails with BadSignature.
+        let mut out = Vec::new();
+        assert!(matches!(
+            format::decrypt_opts(
+                &k1,
+                &DecryptOptions {
+                    passphrase: None,
+                    signer: Some(&mallory_pk),
+                },
+                &mut Cursor::new(&ct),
+                &mut out,
+            ),
+            Err(Error::BadSignature)
+        ));
+    }
+
+    // Unsigned file rejected when caller requires a signer (no downgrade).
+    let unsigned = enc(std::slice::from_ref(&pk1), None, b"forged");
+    let mut out = Vec::new();
+    assert!(matches!(
+        format::decrypt_opts(
+            &k1,
+            &DecryptOptions {
+                passphrase: None,
+                signer: Some(&alice_pk),
+            },
+            &mut Cursor::new(&unsigned),
+            &mut out,
+        ),
+        Err(Error::BadSignature)
+    ));
+
+    // Flipping FLAG_SIGNED in header is rejected by combiner/MAC (Error::Decrypt).
+    let mut ct = Vec::new();
+    format::encrypt_opts(
+        std::slice::from_ref(&pk1),
+        &EncryptOptions {
+            passphrase: None,
+            signer: Some(&alice),
+            anonymous: false,
+        },
+        &mut Cursor::new(b"hello"),
+        &mut ct,
+    )
+    .unwrap();
+    let mut stripped = ct.clone();
+    stripped[11] &= !format::FLAG_SIGNED;
+    let mut out = Vec::new();
+    assert!(matches!(
+        format::decrypt_opts(
+            &k1,
+            &DecryptOptions::default(),
+            &mut Cursor::new(&stripped),
+            &mut out
+        ),
+        Err(Error::Decrypt)
+    ));
 }
 
 #[test]
